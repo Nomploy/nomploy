@@ -144,6 +144,15 @@ void (async () => {
 					// — a freshly-issued cert reaches the pool within ~1 min, and it runs
 					// once immediately on start.
 					startLoadBalancerCertSyncLoop(1);
+					// Self-heal DNS-01: older recreate paths (CrowdSec toggle, Traefik
+					// upgrade) dropped the DNS provider creds from the hub Traefik's env,
+					// silently stalling every DNS-01 renewal. Restore them on start.
+					const { ensureTraefikDnsEnv } = await import(
+						"@nomploy/server/services/settings"
+					);
+					void ensureTraefikDnsEnv().catch((e) =>
+						console.error("ensureTraefikDnsEnv:", e),
+					);
 					// Evaluate user-defined metric alert rules and notify on transitions.
 					const { startAlertLoop } = await import(
 						"@nomploy/server/services/alerts"
@@ -179,11 +188,8 @@ void (async () => {
 					}
 					// Ensure the CrowdSec detector is running when enabled — same
 					// self-heal rationale as the OTel collector above.
-					const {
-						getCrowdsecConfig,
-						deployCrowdsec,
-						startCrowdsecBanSampler,
-					} = await import("@nomploy/server/setup/crowdsec");
+					const { getCrowdsecConfig, deployCrowdsec, startCrowdsecBanSampler } =
+						await import("@nomploy/server/setup/crowdsec");
 					if (getCrowdsecConfig().enabled) {
 						deployCrowdsec().catch((err) =>
 							console.error("crowdsec boot ensure:", err),

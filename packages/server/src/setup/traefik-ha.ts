@@ -160,12 +160,15 @@ ${cs.trustedIPs.map((ip) => `            - ${JSON.stringify(ip)}`).join("\n")}`
 		: "";
 	// Dormant resolver stubs — one per name a router tag may reference — so Traefik
 	// doesn't log "nonexistent certificate resolver" for the hub's DNS-01 resolvers
-	// (letsencrypt-dns / letsencrypt-<provider>). All share one acme.json and an
-	// httpChallenge stub; with the cert already in the KV-served set none ever runs.
+	// (letsencrypt-dns / letsencrypt-<provider>). They point at an unreachable CA:
+	// in practice the pool DID try to issue (HTTP-01, which can't work behind the
+	// pool) whenever it briefly saw no KV cert for a domain, failing against Let's
+	// Encrypt and eating rate limits. Only the hub issues; the pool just serves KV.
 	const certResolversBlock = POOL_CERT_RESOLVERS.map(
 		(name) => `  ${name}:
     acme:
       email: "${email}"
+      caServer: "https://127.0.0.1:9/dormant"
       storage: "/local/acme.json"
       httpChallenge:
         entryPoint: web`,
@@ -327,6 +330,21 @@ const readAcmeFile = (): AcmeFile | null => {
 	const acmePath = acmeJsonPath();
 	if (!existsSync(acmePath)) return null;
 	return JSON.parse(readFileSync(acmePath, "utf8")) as AcmeFile;
+};
+
+/** Indices currently present under traefik/tls/certificates/<i>/… */
+const consulKvCertIndices = async (): Promise<number[]> => {
+	const res = await fetch(`${CONSUL_ADDR}/v1/kv/${KV_CERTS_PREFIX}?keys`, {
+		headers: consulHeaders(),
+	});
+	if (res.status === 404 || !res.ok) return [];
+	const keys = ((await res.json()) as string[] | null) ?? [];
+	const idx = new Set<number>();
+	for (const k of keys) {
+		const m = k.slice(KV_CERTS_PREFIX.length + 1).match(/^(\d+)\//);
+		if (m?.[1]) idx.add(Number(m[1]));
+	}
+	return [...idx];
 };
 
 /** Decode every live cert from the hub's acme.json (base64 PEM per Traefik's
@@ -552,14 +570,20 @@ export const syncTraefikCertsToConsulKV = async (opts?: {
 			return { certCount: certs.length, changed: false };
 		}
 	}
-	await consulKvDeleteTree(KV_CERTS_PREFIX);
 	// Drop the stale single-blob key from the earlier design, if present.
 	await consulKvDeleteTree("traefik/dynamic-config");
+	// Overwrite in place FIRST, then trim leftover indices — never delete the whole
+	// tree up front: that left the pool briefly certless on every sync (serving the
+	// default cert, and nudging its resolvers to try issuing themselves).
 	let i = 0;
 	for (const c of certs) {
 		await consulKvPut(`${KV_CERTS_PREFIX}/${i}/certFile`, c.cert);
 		await consulKvPut(`${KV_CERTS_PREFIX}/${i}/keyFile`, c.key);
 		i++;
+	}
+	for (const idx of await consulKvCertIndices()) {
+		if (idx >= certs.length)
+			await consulKvDeleteTree(`${KV_CERTS_PREFIX}/${idx}/`);
 	}
 	lastSyncedCertHash = hash;
 	return { certCount: certs.length, changed: true };

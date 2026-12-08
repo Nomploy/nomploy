@@ -235,6 +235,15 @@ export const AddDomain = ({ id, type, domainId = "", children }: Props) => {
 	});
 
 	const certificateType = form.watch("certificateType");
+	// Enabled DNS providers → their DNS-01 resolvers (letsencrypt-<provider>), so a
+	// Let's Encrypt domain can pin HTTP-01 or a specific DNS-01 provider instead
+	// of the automatic pick.
+	const { data: dnsProviders } = api.dnsProvider.all.useQuery();
+	const enabledDnsProviders = Array.from(
+		new Set(
+			(dnsProviders ?? []).filter((p) => p.enabled).map((p) => p.provider),
+		),
+	);
 	const useCustomEntrypoint = form.watch("useCustomEntrypoint");
 	const https = form.watch("https");
 	const domainType = form.watch("domainType");
@@ -791,6 +800,62 @@ export const AddDomain = ({ id, type, domainId = "", children }: Props) => {
 												);
 											}}
 										/>
+
+										{certificateType === "letsencrypt" && (
+											<FormField
+												control={form.control}
+												name="customCertResolver"
+												render={({ field }) => (
+													<FormItem>
+														<FormLabel>Challenge</FormLabel>
+														<Select
+															onValueChange={(v) =>
+																field.onChange(v === "auto" ? undefined : v)
+															}
+															value={field.value || "auto"}
+														>
+															<FormControl>
+																<SelectTrigger>
+																	<SelectValue />
+																</SelectTrigger>
+															</FormControl>
+															<SelectContent>
+																<SelectItem value="auto">
+																	Automatic
+																	{enabledDnsProviders.length > 0
+																		? " (DNS-01 via your DNS provider)"
+																		: " (HTTP-01)"}
+																</SelectItem>
+																<SelectItem value="letsencrypt">
+																	HTTP-01
+																</SelectItem>
+																{enabledDnsProviders.length > 0 && (
+																	<SelectItem value="letsencrypt-dns">
+																		DNS-01 (default provider)
+																	</SelectItem>
+																)}
+																{enabledDnsProviders.map((p) => (
+																	<SelectItem
+																		key={p}
+																		value={`letsencrypt-${p}`}
+																	>
+																		DNS-01 · {p}
+																	</SelectItem>
+																))}
+															</SelectContent>
+														</Select>
+														<FormDescription>
+															HTTP-01 needs the domain to point at a single node
+															— it can't renew behind the HA load balancer pool.
+															DNS-01 works anywhere, but only for zones in an
+															enabled DNS provider. Redeploy the service after
+															changing this.
+														</FormDescription>
+														<FormMessage />
+													</FormItem>
+												)}
+											/>
+										)}
 
 										{certificateType === "custom" && (
 											<FormField

@@ -83,6 +83,51 @@ export interface TraefikOptions {
 	skipPull?: boolean;
 }
 
+// Image-provided env that must not be pinned from an old container (a newer
+// image may change it).
+const IMAGE_ENV_KEYS = new Set(["PATH"]);
+
+/**
+ * The env for a (re)created hub Traefik. Callers that don't pass `env` (CrowdSec
+ * toggles, access-log enable, Traefik upgrade) used to recreate the container
+ * with NO env, silently dropping the DNS-01 provider creds — every DNS-01
+ * renewal then failed until something re-ran writeTraefikSetup. Now:
+ *  - no `env` given → keep the current container's env (minus image defaults);
+ *  - on the hub, always merge the enabled DNS providers' creds (keys already
+ *    present win).
+ */
+const resolveTraefikEnv = async (
+	docker: Awaited<ReturnType<typeof getRemoteDocker>>,
+	containerName: string,
+	env: string[] | undefined,
+	serverId?: string,
+): Promise<string[]> => {
+	let base = env;
+	if (!base) {
+		try {
+			const info = await docker.getContainer(containerName).inspect();
+			base = (info.Config?.Env ?? []).filter(
+				(e) => !IMAGE_ENV_KEYS.has(e.split("=")[0] ?? ""),
+			);
+		} catch {
+			base = [];
+		}
+	}
+	const out = [...base];
+	if (!serverId) {
+		try {
+			const { getDnsProviderTraefikEnv } = await import("../services/settings");
+			for (const entry of await getDnsProviderTraefikEnv()) {
+				const key = entry.split("=")[0];
+				if (!out.some((e) => e.startsWith(`${key}=`))) out.push(entry);
+			}
+		} catch (e) {
+			console.error("traefik: couldn't load DNS provider env:", e);
+		}
+	}
+	return out;
+};
+
 export const initializeStandaloneTraefik = async ({
 	env,
 	serverId,
@@ -99,6 +144,14 @@ export const initializeStandaloneTraefik = async ({
 	// host networking (custom ports need a Traefik entrypoint instead).
 	// ExtraHosts keeps the panel's own domain route (http://nomploy:3000)
 	// resolvable, exactly as install.sh does with --add-host.
+	const docker = await getRemoteDocker(serverId);
+	const finalEnv = await resolveTraefikEnv(
+		docker,
+		containerName,
+		env,
+		serverId,
+	);
+
 	const settings: ContainerCreateOptions = {
 		name: containerName,
 		Image: imageName,
@@ -118,10 +171,9 @@ export const initializeStandaloneTraefik = async ({
 				"/var/run/docker.sock:/var/run/docker.sock",
 			],
 		},
-		Env: env,
+		Env: finalEnv,
 	};
 
-	const docker = await getRemoteDocker(serverId);
 	if (!skipPull) {
 		try {
 			await docker.pull(imageName);

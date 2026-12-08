@@ -53,12 +53,12 @@ export const CertStatusBadges = ({ c }: { c: CertRow }) => (
 				</Badge>
 			</Hint>
 		) : c.needsRedeploy ? (
-			<Hint tip="Still issued via HTTP-01, which can't renew behind the HA pool. Redeploy the service that owns this domain to move it onto the DNS-01 resolver.">
+			<Hint tip="Issued via HTTP-01, which can't renew behind the HA pool. In the domain's settings set Challenge to Automatic or DNS-01, then redeploy the service.">
 				<Badge
 					variant="outline"
 					className="border-destructive/40 text-destructive"
 				>
-					redeploy service
+					HTTP-01 stuck
 				</Badge>
 			</Hint>
 		) : c.stale ? (

@@ -610,6 +610,54 @@ export const dnsProviderEnvEntries = (
 	return spec.env.map((key) => `${key}=${token}`);
 };
 
+/**
+ * Env entries carrying the creds of EVERY enabled DNS provider — Traefik holds a
+ * separate `letsencrypt-<provider>` resolver per provider, so e.g. Cloudflare +
+ * Route 53 certs can be issued side by side (each needs its own env:
+ * CF_DNS_API_TOKEN vs AWS_*). Different providers use different env keys.
+ */
+export const getDnsProviderTraefikEnv = async (): Promise<string[]> => {
+	const activeDnsProviders = await db.query.dnsProvider.findMany({
+		where: eq(dnsProvider.enabled, true),
+		columns: { provider: true, token: true },
+	});
+	const env: string[] = [];
+	for (const p of activeDnsProviders) {
+		if (!p.token) continue;
+		env.push(...dnsProviderEnvEntries(p.provider, p.token));
+	}
+	return env;
+};
+
+/**
+ * Self-heal: if the hub Traefik container is missing any enabled DNS provider's
+ * env key (e.g. it was recreated by an older code path that dropped env), recreate
+ * it via writeTraefikSetup so DNS-01 issuance/renewal works again. Returns the
+ * missing keys (empty = healthy / nothing to do).
+ */
+export const ensureTraefikDnsEnv = async (): Promise<string[]> => {
+	const wanted = (await getDnsProviderTraefikEnv()).map(
+		(e) => e.split("=")[0] ?? "",
+	);
+	if (wanted.length === 0) return [];
+	const { getRemoteDocker } = await import("../utils/servers/remote-docker");
+	const docker = await getRemoteDocker();
+	let have: string[] = [];
+	try {
+		const info = await docker.getContainer("nomploy-traefik").inspect();
+		have = (info.Config?.Env ?? []).map((e) => e.split("=")[0] ?? "");
+	} catch {
+		return []; // no standalone hub Traefik here
+	}
+	const missing = wanted.filter((k) => k && !have.includes(k));
+	if (missing.length === 0) return [];
+	console.warn(
+		`traefik: hub container missing DNS provider env (${missing.join(", ")}) — recreating`,
+	);
+	await writeTraefikSetup({ skipPull: true });
+	return missing;
+};
+
 export const writeTraefikSetup = async (input: TraefikOptions) => {
 	const resourceType = await getDockerResourceType(
 		"nomploy-traefik",
@@ -625,24 +673,11 @@ export const writeTraefikSetup = async (input: TraefikOptions) => {
 	// wrapper is the single recreate path (writeTraefikEnv, updateTraefikPorts and
 	// the DNS reconfigure all go through it), so a later env/port change never drops
 	// DNS-01. The token never appears in traefik.yml.
-	const env = [...(input.env ?? [])];
-	// Inject creds for EVERY enabled DNS provider — Traefik holds a separate
-	// `letsencrypt-<provider>` resolver per provider, so e.g. Cloudflare + Route 53
-	// certs can be issued side by side (each needs its own env: CF_DNS_API_TOKEN vs
-	// AWS_*). Different providers use different env keys, so they don't collide.
-	const activeDnsProviders = await db.query.dnsProvider.findMany({
-		where: eq(dnsProvider.enabled, true),
-		columns: { provider: true, token: true },
-	});
-	for (const p of activeDnsProviders) {
-		if (!p.token) continue;
-		for (const entry of dnsProviderEnvEntries(p.provider, p.token)) {
-			const key = entry.split("=")[0];
-			if (!env.some((e) => e.startsWith(`${key}=`))) env.push(entry);
-		}
-	}
+	// (initializeStandaloneTraefik merges the DNS provider creds itself — see
+	// getDnsProviderTraefikEnv — so every recreate path keeps DNS-01 working.)
+	// `env` undefined → initializeStandaloneTraefik keeps the current container's.
 	await initializeStandaloneTraefik({
-		env,
+		env: input.env,
 		additionalPorts: input.additionalPorts,
 		serverId: input.serverId,
 		skipPull: input.skipPull,
