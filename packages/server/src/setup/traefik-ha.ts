@@ -1,10 +1,27 @@
-import { createHash, X509Certificate } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+	chmodSync,
+	copyFileSync,
+	existsSync,
+	readdirSync,
+	readFileSync,
+	writeFileSync,
+} from "node:fs";
 import path from "node:path";
 import { paths } from "../constants";
 import { DNS01_PROVIDERS } from "../services/settings";
 import { encodeBase64 } from "../utils/docker/utils";
 import { execAsync } from "../utils/process/execAsync";
+import {
+	type AcmeFile,
+	analyzeAcme,
+	daysLeftOf,
+	extractRuleHosts,
+	hostIsLive,
+	isStaleCert,
+	RENEWAL_WINDOW_DAYS,
+	removeAcmeCerts,
+} from "./acme-certs";
 import { getCrowdsecBouncer } from "./crowdsec";
 import { getOtelConfig } from "./otel-collector";
 import { getTraefikVersion } from "./traefik-setup";
@@ -304,74 +321,202 @@ const consulKvKeyCount = async (prefix: string): Promise<number> => {
 	return Array.isArray(keys) ? keys.length : 0;
 };
 
+const acmeJsonPath = () => path.join(paths().MAIN_TRAEFIK_PATH, "acme.json");
+
+const readAcmeFile = (): AcmeFile | null => {
+	const acmePath = acmeJsonPath();
+	if (!existsSync(acmePath)) return null;
+	return JSON.parse(readFileSync(acmePath, "utf8")) as AcmeFile;
+};
+
 /** Decode every live cert from the hub's acme.json (base64 PEM per Traefik's
- * on-disk format) into inline PEM strings. */
+ * on-disk format) into inline PEM strings. Superseded duplicates (an older cert
+ * for a domain that a newer resolver re-issued) are skipped so the pool never
+ * serves the stale copy. */
 const readAcmeCertificates = (): { cert: string; key: string }[] => {
-	const out: { cert: string; key: string }[] = [];
 	try {
-		const acmePath = path.join(paths().MAIN_TRAEFIK_PATH, "acme.json");
-		if (!existsSync(acmePath)) return out;
-		const acme = JSON.parse(readFileSync(acmePath, "utf8")) as Record<
-			string,
-			{ Certificates?: { certificate?: string; key?: string }[] }
-		>;
-		for (const resolver of Object.values(acme)) {
-			for (const c of resolver?.Certificates ?? []) {
-				if (!c?.certificate || !c?.key) continue;
-				out.push({
-					cert: Buffer.from(c.certificate, "base64").toString("utf8"),
-					key: Buffer.from(c.key, "base64").toString("utf8"),
-				});
-			}
-		}
+		const acme = readAcmeFile();
+		if (!acme) return [];
+		return analyzeAcme(acme)
+			.filter((c) => !c.superseded)
+			.map((c) => ({
+				cert: Buffer.from(c.certificate, "base64").toString("utf8"),
+				key: Buffer.from(c.key, "base64").toString("utf8"),
+			}));
 	} catch (e) {
 		console.error("traefik-ha: failed to read acme.json for cert sync:", e);
+		return [];
 	}
-	return out;
 };
 
 export type PoolCert = {
 	domain: string;
 	notAfter: string;
 	daysLeft: number;
+	/** acme.json section (cert resolver) the cert lives under. */
+	resolver: string;
+	/** A newer cert for the same domain exists under another resolver. */
+	superseded: boolean;
 };
 
 /** Read the served certs' domain + expiry from the hub's acme.json (X.509). */
 export const getPoolCertMeta = (): PoolCert[] => {
-	const out: PoolCert[] = [];
 	try {
-		const acmePath = path.join(paths().MAIN_TRAEFIK_PATH, "acme.json");
-		if (!existsSync(acmePath)) return out;
-		const acme = JSON.parse(readFileSync(acmePath, "utf8")) as Record<
-			string,
-			{
-				Certificates?: {
-					certificate?: string;
-					domain?: { main?: string };
-				}[];
-			}
-		>;
-		for (const resolver of Object.values(acme)) {
-			for (const c of resolver?.Certificates ?? []) {
-				if (!c?.certificate) continue;
-				try {
-					const pem = Buffer.from(c.certificate, "base64").toString("utf8");
-					const x = new X509Certificate(pem);
-					const notAfter = new Date(x.validTo);
-					out.push({
-						domain: c.domain?.main ?? x.subject.replace(/^CN=/, ""),
-						notAfter: notAfter.toISOString(),
-						daysLeft: Math.floor((notAfter.getTime() - Date.now()) / 86400_000),
-					});
-				} catch {
-					// skip unparseable cert
-				}
-			}
-		}
+		const acme = readAcmeFile();
+		if (!acme) return [];
+		return analyzeAcme(acme)
+			.filter((c) => c.notAfter)
+			.map((c) => ({
+				domain: c.domain,
+				notAfter: (c.notAfter as Date).toISOString(),
+				daysLeft: daysLeftOf(c),
+				resolver: c.resolver,
+				superseded: c.superseded,
+			}))
+			.sort((a, b) => a.daysLeft - b.daysLeft);
 	} catch (e) {
 		console.error("traefik-ha: failed to read acme.json for cert meta:", e);
+		return [];
 	}
-	return out.sort((a, b) => a.daysLeft - b.daysLeft);
+};
+
+/** Certs that actually matter for expiry alerts (stale duplicates excluded). */
+export const getActivePoolCertMeta = (): PoolCert[] =>
+	getPoolCertMeta().filter((c) => !c.superseded);
+
+/**
+ * Every host some live Traefik router routes: Host(`…`) rules in the Consul
+ * catalog tags (all Nomad-run apps, packs, panel, registry) plus the hub's
+ * file-provider dynamic config. Null when the catalog can't be read, so callers
+ * never treat "unknown" as "unused".
+ */
+export const getLiveRouterHosts = async (): Promise<Set<string> | null> => {
+	const hosts = new Set<string>();
+	try {
+		const res = await fetch(`${CONSUL_ADDR}/v1/catalog/services`, {
+			headers: consulHeaders(),
+		});
+		if (!res.ok) return null;
+		const services = (await res.json()) as Record<string, string[] | null>;
+		for (const tags of Object.values(services ?? {})) {
+			for (const h of extractRuleHosts((tags ?? []).join("\n"))) hosts.add(h);
+		}
+	} catch {
+		return null;
+	}
+	try {
+		const dir = paths().DYNAMIC_TRAEFIK_PATH;
+		if (existsSync(dir)) {
+			for (const f of readdirSync(dir)) {
+				if (!/\.(ya?ml|toml)$/.test(f)) continue;
+				const text = readFileSync(path.join(dir, f), "utf8");
+				for (const h of extractRuleHosts(text)) hosts.add(h);
+			}
+		}
+	} catch {
+		return null;
+	}
+	return hosts;
+};
+
+export type PoolCertReport = PoolCert & {
+	/** Routed by a live router (null = unknown). */
+	inUse: boolean | null;
+	/** Safe to prune (superseded, or unrouted with a stuck renewal). */
+	stale: boolean;
+	/** In use, still on HTTP-01 while DNS-01 is the default, renewal stuck. */
+	needsRedeploy: boolean;
+};
+
+/** getPoolCertMeta + routing status, for the UI. */
+export const getPoolCertReport = async (
+	defaultResolver: string,
+): Promise<PoolCertReport[]> => {
+	const acme = (() => {
+		try {
+			return readAcmeFile();
+		} catch {
+			return null;
+		}
+	})();
+	if (!acme) return [];
+	const live = await getLiveRouterHosts();
+	return analyzeAcme(acme)
+		.filter((c) => c.notAfter)
+		.map((c) => {
+			const daysLeft = daysLeftOf(c);
+			const inUse = live
+				? [c.domain, ...c.sans].some((h) => hostIsLive(h, live))
+				: null;
+			return {
+				domain: c.domain,
+				notAfter: (c.notAfter as Date).toISOString(),
+				daysLeft,
+				resolver: c.resolver,
+				superseded: c.superseded,
+				inUse,
+				stale: isStaleCert(c, live),
+				needsRedeploy:
+					!c.superseded &&
+					inUse === true &&
+					c.resolver === "letsencrypt" &&
+					defaultResolver !== "letsencrypt" &&
+					daysLeft < RENEWAL_WINDOW_DAYS,
+			};
+		})
+		.sort((a, b) => a.daysLeft - b.daysLeft);
+};
+
+const HUB_TRAEFIK_CONTAINER = "nomploy-traefik";
+
+/**
+ * Drop stale entries (see isStaleCert) from the hub's acme.json. Traefik keeps
+ * its cert store in memory and rewrites acme.json from it, so the hub Traefik is
+ * stopped for the edit and started again (a few seconds of hub ingress; the HA
+ * pool keeps serving from KV). A timestamped backup of acme.json is kept next to
+ * it. Afterwards the KV cert store is re-synced.
+ */
+export const pruneStaleAcmeCerts = async (): Promise<{
+	removed: { domain: string; resolver: string; daysLeft: number }[];
+	backup: string | null;
+}> => {
+	const live = await getLiveRouterHosts();
+	const before = readAcmeFile();
+	if (!before) return { removed: [], backup: null };
+	const stale = analyzeAcme(before).filter((c) => isStaleCert(c, live));
+	if (stale.length === 0) return { removed: [], backup: null };
+
+	// Make sure the hub Traefik is a container we can stop/start before touching
+	// anything.
+	await execAsync(`docker inspect ${HUB_TRAEFIK_CONTAINER} --format '{{.Id}}'`);
+
+	const acmePath = acmeJsonPath();
+	const backup = `${acmePath}.bak-${Date.now()}`;
+	await execAsync(`docker stop ${HUB_TRAEFIK_CONTAINER}`);
+	let removed: { domain: string; resolver: string; daysLeft: number }[] = [];
+	try {
+		// Re-read after the stop: Traefik may have written renewals meanwhile.
+		const current = readAcmeFile() ?? before;
+		const drop = analyzeAcme(current).filter((c) => isStaleCert(c, live));
+		copyFileSync(acmePath, backup);
+		writeFileSync(
+			acmePath,
+			JSON.stringify(removeAcmeCerts(current, drop), null, "\t"),
+			{ mode: 0o600 },
+		);
+		chmodSync(acmePath, 0o600);
+		removed = drop.map((c) => ({
+			domain: c.domain,
+			resolver: c.resolver,
+			daysLeft: daysLeftOf(c),
+		}));
+	} finally {
+		await execAsync(`docker start ${HUB_TRAEFIK_CONTAINER}`);
+	}
+	await syncTraefikCertsToConsulKV({ force: true }).catch((e) =>
+		console.error("traefik-ha: KV re-sync after prune failed:", e),
+	);
+	return { removed, backup };
 };
 
 // Hash of the cert set last written to KV. Lets the frequent auto-resync loop

@@ -18,6 +18,7 @@ import {
 	TableRow,
 } from "@/components/ui/table";
 import { api } from "@/utils/api";
+import { CertStatusBadges, PruneStaleCertsButton } from "./cert-status";
 
 const SOON = 14; // days-left threshold for "expiring soon"
 
@@ -28,16 +29,23 @@ const SOON = 14; // days-left threshold for "expiring soon"
  * (e.g. a broken DNS-01 / HTTP-01 challenge) before it takes a domain down.
  */
 export const ShowCertExpiry = () => {
-	const { data: certs, isLoading } = api.nomad.getLoadBalancerCerts.useQuery(
-		undefined,
-		{ refetchInterval: 300000 },
-	);
+	const {
+		data: certs,
+		isLoading,
+		refetch,
+	} = api.nomad.getLoadBalancerCerts.useQuery(undefined, {
+		refetchInterval: 300000,
+	});
 
 	if (isLoading) return <Skeleton className="h-48 w-full" />;
 
 	const list = certs ?? [];
-	const expired = list.filter((c) => c.daysLeft < 0).length;
-	const soon = list.filter((c) => c.daysLeft >= 0 && c.daysLeft < SOON).length;
+	// Stale leftovers (old duplicates / unrouted) don't count toward the summary —
+	// they aren't served, so their countdown isn't a real outage risk.
+	const live = list.filter((c) => !c.superseded && !c.stale);
+	const expired = live.filter((c) => c.daysLeft < 0).length;
+	const soon = live.filter((c) => c.daysLeft >= 0 && c.daysLeft < SOON).length;
+	const staleCount = list.length - live.length;
 
 	return (
 		<Card className="bg-background">
@@ -53,8 +61,15 @@ export const ShowCertExpiry = () => {
 							? `${expired} expired, ${soon} expiring within ${SOON} days.`
 							: soon > 0
 								? `${soon} certificate(s) expiring within ${SOON} days.`
-								: `${list.length} certificate(s), all renewed in time.`}
+								: `${live.length} certificate(s), all renewed in time.`}
+					{staleCount > 0 &&
+						` ${staleCount} stale leftover(s) (old duplicates or unused domains) can be cleaned up.`}
 				</CardDescription>
+				{staleCount > 0 && (
+					<div>
+						<PruneStaleCertsButton certs={list} onDone={() => refetch()} />
+					</div>
+				)}
 			</CardHeader>
 			{list.length > 0 && (
 				<CardContent>
@@ -62,18 +77,26 @@ export const ShowCertExpiry = () => {
 						<TableHeader>
 							<TableRow>
 								<TableHead>Domain</TableHead>
+								<TableHead>Issuer</TableHead>
 								<TableHead>Expires</TableHead>
 								<TableHead className="text-right">Status</TableHead>
 							</TableRow>
 						</TableHeader>
 						<TableBody>
 							{list.map((c) => {
-								const isExpired = c.daysLeft < 0;
-								const isSoon = !isExpired && c.daysLeft < SOON;
+								const ignorable = c.superseded || c.stale;
+								const isExpired = !ignorable && c.daysLeft < 0;
+								const isSoon = !ignorable && !isExpired && c.daysLeft < SOON;
 								return (
-									<TableRow key={c.domain}>
+									<TableRow
+										key={`${c.resolver}/${c.domain}`}
+										className={c.superseded || c.stale ? "opacity-60" : ""}
+									>
 										<TableCell className="font-mono text-sm">
 											{c.domain}
+										</TableCell>
+										<TableCell>
+											<CertStatusBadges c={c} />
 										</TableCell>
 										<TableCell className="text-sm text-muted-foreground">
 											{formatDistanceToNow(new Date(c.notAfter), {
@@ -95,6 +118,13 @@ export const ShowCertExpiry = () => {
 													className="gap-1 border-amber-500/40 text-amber-600"
 												>
 													<ShieldAlert className="size-3" />
+													{c.daysLeft}d left
+												</Badge>
+											) : ignorable ? (
+												<Badge
+													variant="outline"
+													className="text-muted-foreground"
+												>
 													{c.daysLeft}d left
 												</Badge>
 											) : (

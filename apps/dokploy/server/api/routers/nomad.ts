@@ -20,6 +20,7 @@ import {
 	findApplicationById,
 	updateApplication,
 } from "@nomploy/server/services/application";
+import { getDefaultCertResolver } from "@nomploy/server/services/cert-resolver";
 import {
 	findComposeById,
 	updateCompose,
@@ -88,7 +89,8 @@ import {
 } from "@nomploy/server/setup/pack-registry";
 import {
 	deployTraefikHaSystemJob,
-	getPoolCertMeta,
+	getPoolCertReport,
+	pruneStaleAcmeCerts,
 	stopTraefikHaSystemJob,
 	syncTraefikCertsToConsulKV,
 	TRAEFIK_HA_JOB_NAME,
@@ -495,6 +497,8 @@ const preflightNode = async (
 		return false;
 	}
 };
+
+type LbLogSource = { node: string; text: string; error?: string };
 
 export const nomadRouter = createTRPCRouter({
 	getJobs: withPermission("server", "read")
@@ -1119,10 +1123,34 @@ export const nomadRouter = createTRPCRouter({
 		},
 	),
 
-	// The certs the pool serves + their expiry (from the hub's acme.json).
+	// The certs the pool serves + their expiry (from the hub's acme.json), with
+	// the resolver each lives under and whether it's a stale leftover (superseded
+	// duplicate, or unrouted with a stuck renewal) or still needs a redeploy to
+	// move off HTTP-01.
 	getLoadBalancerCerts: withPermission("server", "read").query(async () =>
-		getPoolCertMeta(),
+		getPoolCertReport(
+			await getDefaultCertResolver().catch(() => "letsencrypt"),
+		),
 	),
+
+	// Drop stale entries from acme.json (briefly restarts the hub Traefik; keeps
+	// a backup) and re-sync the shared KV cert store.
+	pruneLoadBalancerCerts: adminProcedure.mutation(async ({ ctx }) => {
+		try {
+			const res = await pruneStaleAcmeCerts();
+			await audit(ctx, {
+				action: "update",
+				resourceType: "settings",
+				resourceName: `pruned ${res.removed.length} stale TLS cert(s)`,
+			}).catch(() => {});
+			return res;
+		} catch (e) {
+			throw new TRPCError({
+				code: "INTERNAL_SERVER_ERROR",
+				message: e instanceof Error ? e.message : String(e),
+			});
+		}
+	}),
 
 	// Cluster nodes with pool eligibility (tagged / hub-excluded) for the
 	// node-tagging UI.
@@ -1347,7 +1375,11 @@ export const nomadRouter = createTRPCRouter({
 				const res = await client.request(
 					withNs(`/job/${TRAEFIK_HA_JOB_NAME}/allocations`, cfg.namespace),
 				);
-				if (!res.ok) return [] as { node: string; text: string }[];
+				if (!res.ok)
+					throw new TRPCError({
+						code: "INTERNAL_SERVER_ERROR",
+						message: `Couldn't list pool allocations (Nomad ${res.status})`,
+					});
 				// biome-ignore lint/suspicious/noExplicitAny: Nomad alloc stub shape
 				const allocs = (await res.json()) as any[];
 				const running = allocs.filter(
@@ -1357,22 +1389,38 @@ export const nomadRouter = createTRPCRouter({
 						(!input.node || a.NodeName === input.node),
 				);
 				return Promise.all(
-					running.map(async (a) => {
+					running.map(async (a): Promise<LbLogSource> => {
 						try {
 							const logRes = await client.request(
-								`/client/fs/logs/${a.ID}?task=traefik&type=${input.logType}&plain=true&origin=end&offset=60000`,
+								withNs(
+									`/client/fs/logs/${a.ID}?task=traefik&type=${input.logType}&plain=true&origin=end&offset=60000`,
+									cfg.namespace,
+								),
 							);
+							if (!logRes.ok) {
+								const body = (await logRes.text().catch(() => "")).trim();
+								return {
+									node: a.NodeName as string,
+									text: "",
+									error: `Nomad ${logRes.status}${body ? `: ${body.slice(0, 300)}` : ""}`,
+								};
+							}
+							return { node: a.NodeName as string, text: await logRes.text() };
+						} catch (e) {
 							return {
 								node: a.NodeName as string,
-								text: logRes.ok ? await logRes.text() : "",
+								text: "",
+								error: e instanceof Error ? e.message : String(e),
 							};
-						} catch {
-							return { node: a.NodeName as string, text: "" };
 						}
 					}),
 				);
-			} catch {
-				return [] as { node: string; text: string }[];
+			} catch (e) {
+				if (e instanceof TRPCError) throw e;
+				throw new TRPCError({
+					code: "INTERNAL_SERVER_ERROR",
+					message: e instanceof Error ? e.message : String(e),
+				});
 			}
 		}),
 

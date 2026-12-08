@@ -19,13 +19,13 @@ import {
 	getLatestCrowdsecBanCount,
 } from "../setup/crowdsec";
 import { getLoadBalancerMetricsHistory } from "../setup/loadbalancer-dns";
-import { getPoolCertMeta } from "../setup/traefik-ha";
 import {
 	getLogAgentHealth,
 	getOtelCollectorHealth,
 } from "../setup/otel-collector";
-import { getCostMetricHistory, getLatestCostValue } from "./cost";
+import { getActivePoolCertMeta } from "../setup/traefik-ha";
 import { sendClusterAlertNotifications } from "../utils/notifications/cluster-alert";
+import { getCostMetricHistory, getLatestCostValue } from "./cost";
 
 export type MetricMeta = {
 	metric: AlertMetric;
@@ -176,7 +176,7 @@ const computeValue = async (rule: AlertRule): Promise<number | null> => {
 	// Min days-left across all served LB certs. Null when no certs are found
 	// (e.g. no HA pool / acme.json yet) so the rule is skipped, not fired.
 	if (rule.metric === "cert_min_days_left") {
-		const certs = getPoolCertMeta();
+		const certs = getActivePoolCertMeta();
 		if (certs.length === 0) return null;
 		return Math.min(...certs.map((c) => c.daysLeft));
 	}
@@ -238,10 +238,7 @@ export type MetricPoint = { ts: number; value: number };
  * Bucket a time series down to at most `max` points (avg per bucket) so a long
  * range (7d/30d) stays cheap to ship + render. Short ranges pass through.
  */
-export const downsample = (
-	points: MetricPoint[],
-	max = 300,
-): MetricPoint[] => {
+export const downsample = (points: MetricPoint[], max = 300): MetricPoint[] => {
 	if (points.length <= max) return points;
 	const first = points[0]?.ts ?? 0;
 	const last = points[points.length - 1]?.ts ?? 0;
@@ -309,7 +306,7 @@ export const getMetricHistory = async (
 	}
 	if (metric === "cert_min_days_left") {
 		// No stored history (it moves ~once a day) — show the current value as a point.
-		const certs = getPoolCertMeta();
+		const certs = getActivePoolCertMeta();
 		if (certs.length === 0) return { points: [], unit };
 		const value = Math.min(...certs.map((c) => c.daysLeft));
 		return { points: [{ ts: Date.now(), value }], unit };
@@ -369,7 +366,11 @@ export const getServiceMetricSeriesAll = async (
 							: 0,
 			}))
 			.sort((a, b) => a.ts - b.ts);
-		out.push({ appName: t.appName, label: t.label, points: downsample(points) });
+		out.push({
+			appName: t.appName,
+			label: t.label,
+			points: downsample(points),
+		});
 	}
 	return out;
 };

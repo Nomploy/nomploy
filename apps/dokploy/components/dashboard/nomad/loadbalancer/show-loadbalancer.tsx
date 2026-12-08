@@ -17,6 +17,10 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import { CartesianGrid, Line, LineChart, XAxis, YAxis } from "recharts";
 import { toast } from "sonner";
+import {
+	CertStatusBadges,
+	PruneStaleCertsButton,
+} from "@/components/dashboard/security/cert-status";
 import { DialogAction } from "@/components/shared/dialog-action";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -198,9 +202,10 @@ const PoolCard = ({ canManage }: { canManage: boolean }) => {
 /** Certificates the pool serves + expiry. Auto-renewed on the hub, resynced to
  * the pool's Consul KV every ~5 min (only when they change). */
 const CertificatesCard = ({ canManage }: { canManage: boolean }) => {
-	const { data: certs } = api.nomad.getLoadBalancerCerts.useQuery(undefined, {
-		refetchInterval: 60000,
-	});
+	const { data: certs, refetch: refetchCerts } =
+		api.nomad.getLoadBalancerCerts.useQuery(undefined, {
+			refetchInterval: 60000,
+		});
 	const syncCerts = api.nomad.syncLoadBalancerCerts.useMutation();
 	const certBadge = (d: number) =>
 		d < 14
@@ -227,25 +232,31 @@ const CertificatesCard = ({ canManage }: { canManage: boolean }) => {
 					</CardDescription>
 				</div>
 				{canManage && (
-					<Button
-						size="sm"
-						variant="outline"
-						isLoading={syncCerts.isPending}
-						onClick={async () => {
-							await syncCerts
-								.mutateAsync()
-								.then((r) =>
-									toast.success("Certs synced", {
-										description: `${r.certCount} cert(s) refreshed in the shared store`,
-									}),
-								)
-								.catch((e) =>
-									toast.error("Cert sync failed", { description: e.message }),
-								);
-						}}
-					>
-						Sync now
-					</Button>
+					<div className="flex flex-wrap gap-2">
+						<PruneStaleCertsButton
+							certs={certs ?? []}
+							onDone={() => refetchCerts()}
+						/>
+						<Button
+							size="sm"
+							variant="outline"
+							isLoading={syncCerts.isPending}
+							onClick={async () => {
+								await syncCerts
+									.mutateAsync()
+									.then((r) =>
+										toast.success("Certs synced", {
+											description: `${r.certCount} cert(s) refreshed in the shared store`,
+										}),
+									)
+									.catch((e) =>
+										toast.error("Cert sync failed", { description: e.message }),
+									);
+							}}
+						>
+							Sync now
+						</Button>
+					</div>
 				)}
 			</CardHeader>
 			<CardContent>
@@ -258,15 +269,25 @@ const CertificatesCard = ({ canManage }: { canManage: boolean }) => {
 					<div className="flex flex-col gap-1.5">
 						{(certs ?? []).map((c) => (
 							<div
-								key={c.domain}
-								className="flex items-center justify-between rounded-md border px-2.5 py-1.5 text-sm"
+								key={`${c.resolver}/${c.domain}`}
+								className={`flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-sm ${c.superseded || c.stale ? "opacity-60" : ""}`}
 							>
-								<span className="truncate font-mono text-xs">{c.domain}</span>
+								<div className="flex min-w-0 flex-col gap-1 sm:flex-row sm:items-center sm:gap-2">
+									<span className="truncate font-mono text-xs">{c.domain}</span>
+									<CertStatusBadges c={c} />
+								</div>
 								<div className="flex items-center gap-2">
 									<span className="text-muted-foreground text-xs">
 										{new Date(c.notAfter).toLocaleDateString()}
 									</span>
-									<Badge variant="outline" className={certBadge(c.daysLeft)}>
+									<Badge
+										variant="outline"
+										className={
+											c.superseded || c.stale
+												? "text-muted-foreground"
+												: certBadge(c.daysLeft)
+										}
+									>
 										{c.daysLeft}d left
 									</Badge>
 								</div>
@@ -1320,10 +1341,15 @@ const LogsView = () => {
 	const [errorsOnly, setErrorsOnly] = useState(false);
 	const [paused, setPaused] = useState(false);
 
-	const { data: perNode, isFetching } = api.nomad.getLoadBalancerLogs.useQuery(
+	const {
+		data: perNode,
+		isFetching,
+		error: logsError,
+	} = api.nomad.getLoadBalancerLogs.useQuery(
 		{ node: scope === "all" ? undefined : scope, logType },
 		{ refetchInterval: paused ? false : 5000 },
 	);
+	const fetchErrors = (perNode ?? []).filter((s) => s.error);
 
 	const q = query.trim().toLowerCase();
 	const sources = perNode ?? [];
@@ -1431,7 +1457,27 @@ const LogsView = () => {
 					</div>
 				</div>
 			</CardHeader>
-			<CardContent>
+			<CardContent className="flex flex-col gap-3">
+				{logsError && (
+					<p className="rounded-md border border-destructive/40 px-3 py-2 text-destructive text-sm">
+						Couldn't load logs: {logsError.message}
+					</p>
+				)}
+				{fetchErrors.map((s) => (
+					<p
+						key={s.node}
+						className="rounded-md border border-amber-500/40 px-3 py-2 text-amber-600 text-sm dark:text-amber-400"
+					>
+						{s.node}: couldn't read Traefik {logType} — {s.error}
+					</p>
+				))}
+				{perNode && perNode.length === 0 && !logsError && (
+					<p className="text-muted-foreground text-sm">
+						No running load balancer instances
+						{scope === "all" ? "" : ` on ${scope}`} — deploy the pool (Overview
+						tab) first.
+					</p>
+				)}
 				{logType === "stdout" ? (
 					accessRows.length === 0 ? (
 						<p className="text-muted-foreground text-sm">
