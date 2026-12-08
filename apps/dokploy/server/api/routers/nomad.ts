@@ -24,8 +24,8 @@ import {
 	findComposeById,
 	updateCompose,
 } from "@nomploy/server/services/compose";
-import { checkServicePermissionAndAccess } from "@nomploy/server/services/permission";
 import { getClusterHealth } from "@nomploy/server/services/health";
+import { checkServicePermissionAndAccess } from "@nomploy/server/services/permission";
 import { rightsizeService } from "@nomploy/server/services/rightsize";
 import { getScalingSuggestions } from "@nomploy/server/services/scaling-suggestions";
 import { getProvisioner } from "@nomploy/server/setup/autoscale";
@@ -74,6 +74,11 @@ import {
 	serverMeshMembers,
 	writeCluster,
 } from "@nomploy/server/setup/nomad-mesh";
+import {
+	NOMAD_UPGRADE_SCRIPT,
+	parseNomadUpgradeOutput,
+	runOnControlPlaneHost,
+} from "@nomploy/server/setup/nomad-upgrade";
 import { getOtelConfig } from "@nomploy/server/setup/otel-collector";
 import {
 	type GalleryPack,
@@ -97,7 +102,12 @@ import { observable } from "@trpc/server/observable";
 import { and, asc, desc, eq, ne } from "drizzle-orm";
 import { z } from "zod";
 import { audit } from "@/server/api/utils/audit";
-import { createTRPCRouter, protectedProcedure, withPermission } from "../trpc";
+import {
+	adminProcedure,
+	createTRPCRouter,
+	protectedProcedure,
+	withPermission,
+} from "../trpc";
 
 // Control-plane-local Nomad (used when no serverId is given).
 const DEFAULT_ADDRESS = process.env.NOMAD_ADDRESS || "http://127.0.0.1:4646";
@@ -1908,7 +1918,7 @@ done
 
 			// Map overlay IP → server record, so the UI can drive an assisted upgrade
 			// over that server's SSH. The control-plane hub has no server row (the
-			// panel runs on it) → no serverId → upgraded manually.
+			// panel runs on it) → no serverId → upgradeControlPlaneNode instead.
 			const org = ctx.session?.activeOrganizationId;
 			const serverRows = org
 				? await db.query.server.findMany({
@@ -1944,11 +1954,10 @@ done
 						consulVersion,
 						role,
 						isLeader: !!n.Address && n.Address === leaderIp,
-						// null for the hub (no server row) → manual upgrade.
+						// null for the hub (no server row) → upgradeControlPlaneNode.
 						serverId: serverIdByIp.get(n.Address) ?? null,
-						// The control-plane hub can't be upgraded by the panel (it runs
-						// inside a container without host apt/systemd access) → the UI
-						// shows a manual `apt`+restart step instead of an Upgrade button.
+						// The control-plane hub is upgraded through the host helper
+						// container (upgradeControlPlaneNode), not over SSH.
 						isControlPlane,
 					};
 				}),
@@ -1984,9 +1993,9 @@ done
 	// Assisted upgrade of one node's Nomad package over its SSH connection. Only
 	// restarts the agent if apt actually upgraded the package (so running it with
 	// nothing newer available is a safe no-op — no gratuitous scheduler restart).
-	// The control-plane hub has no server record (the panel runs on it) so it is
-	// not upgradable here — upgrade it manually. Callers drive one node at a time
-	// in quorum-safe order (workers, then followers, leader last).
+	// Callers drive one node at a time in quorum-safe order (workers, then
+	// followers, leader last). The hub has no server record — see
+	// upgradeControlPlaneNode.
 	upgradeNode: withPermission("server", "create")
 		.input(z.object({ serverId: z.string() }))
 		.mutation(async ({ input, ctx }) => {
@@ -1994,27 +2003,33 @@ done
 			if (server.organizationId !== ctx.session?.activeOrganizationId) {
 				throw new TRPCError({ code: "UNAUTHORIZED" });
 			}
-			// $before/$after are shell vars; \${Version} is a literal dpkg format
-			// string (escaped so JS doesn't interpolate it).
-			const cmd = `set -e
-before=$(dpkg-query -W -f='\${Version}' nomad 2>/dev/null || echo none)
-apt-get update -qq
-DEBIAN_FRONTEND=noninteractive apt-get install -y --only-upgrade nomad
-after=$(dpkg-query -W -f='\${Version}' nomad 2>/dev/null || echo none)
-if [ "$before" != "$after" ]; then
-  systemctl restart nomad
-  echo "UPGRADED nomad $before -> $after (agent restarted)"
-else
-  echo "NOOP nomad already at $after (no restart)"
-fi`;
-			const { stdout, stderr } = await execAsyncRemote(input.serverId, cmd);
-			const output = `${stdout}${stderr}`.trim();
-			return {
-				success: true,
-				changed: /^UPGRADED/m.test(output),
-				output: output.slice(-4000),
-			};
+			const { stdout, stderr } = await execAsyncRemote(
+				input.serverId,
+				NOMAD_UPGRADE_SCRIPT,
+			);
+			return { success: true, ...parseNomadUpgradeOutput(stdout, stderr) };
 		}),
+
+	// Same upgrade on the control-plane hub. The panel runs on the hub, so instead
+	// of SSH it runs the script on the host through a privileged helper container
+	// (runOnControlPlaneHost). Cluster-wide, so admins/owners only. The Nomad agent
+	// restart briefly drops the panel's Nomad API; the panel alloc reattaches.
+	upgradeControlPlaneNode: adminProcedure.mutation(async () => {
+		try {
+			const { stdout, stderr } =
+				await runOnControlPlaneHost(NOMAD_UPGRADE_SCRIPT);
+			return { success: true, ...parseNomadUpgradeOutput(stdout, stderr) };
+		} catch (e) {
+			throw new TRPCError({
+				code: "INTERNAL_SERVER_ERROR",
+				message:
+					`Control-plane upgrade failed: ${e instanceof Error ? e.message : String(e)}`.slice(
+						0,
+						2000,
+					),
+			});
+		}
+	}),
 
 	// ── Version history / rollback ─────────────────────────────────────────────
 	// Nomad keeps every submitted version of a job. This lists them so the UI can

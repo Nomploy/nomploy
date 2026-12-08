@@ -43,11 +43,11 @@ interface VersionNode {
 	isControlPlane?: boolean;
 }
 
-// The control-plane hub runs the panel inside a container without host apt/systemd
-// access, so the panel can't upgrade the host's Nomad for it. Surface the exact
-// manual step instead of a dead "manual" label. `systemctl restart nomad` does a
-// graceful raft leadership handoff, so it's safe to run even when the hub is leader.
-const CONTROL_PLANE_UPGRADE_CMD =
+// Fallback for a node the panel can't reach at all (no server record and not the
+// control-plane hub, which the panel upgrades through a host helper container).
+// `systemctl restart nomad` does a graceful raft leadership handoff, so it's safe
+// to run even on the leader.
+const MANUAL_UPGRADE_CMD =
 	"apt-get update -qq && apt-get install -y --only-upgrade nomad && systemctl restart nomad";
 
 const ManualUpgrade = ({ node }: { node: VersionNode }) => (
@@ -60,24 +60,23 @@ const ManualUpgrade = ({ node }: { node: VersionNode }) => (
 		</DialogTrigger>
 		<DialogContent>
 			<DialogHeader>
-				<DialogTitle>Upgrade Nomad on {node.name} (control plane)</DialogTitle>
+				<DialogTitle>Upgrade Nomad on {node.name}</DialogTitle>
 				<DialogDescription>
-					The control plane runs the panel itself (in a container without host
-					access), so the panel can't upgrade its own host from here. Run this
-					on <span className="font-mono">{node.name}</span> over SSH — the
-					restart hands off raft leadership gracefully and running allocations
-					(including this panel) reattach, so there's no downtime.
+					This node has no server record in the panel, so the panel can't reach
+					it. Run this on <span className="font-mono">{node.name}</span> over
+					SSH. The restart hands off raft leadership gracefully and running
+					allocations reattach, so there's no downtime.
 				</DialogDescription>
 			</DialogHeader>
 			<div className="break-all rounded-md bg-muted p-3 font-mono text-xs">
-				{CONTROL_PLANE_UPGRADE_CMD}
+				{MANUAL_UPGRADE_CMD}
 			</div>
 			<DialogFooter>
 				<Button
 					variant="outline"
 					onClick={() =>
 						navigator.clipboard
-							?.writeText(CONTROL_PLANE_UPGRADE_CMD)
+							?.writeText(MANUAL_UPGRADE_CMD)
 							.then(() => toast.success("Command copied"))
 							.catch(() => {})
 					}
@@ -103,6 +102,8 @@ export const ShowClusterUpgrade = ({ serverId }: { serverId?: string }) => {
 		{ refetchInterval: 30000 },
 	);
 	const upgrade = api.nomad.upgradeNode.useMutation();
+	const upgradeControlPlane = api.nomad.upgradeControlPlaneNode.useMutation();
+	const upgrading = upgrade.isPending || upgradeControlPlane.isPending;
 
 	if (isLoading || !data) {
 		return (
@@ -126,18 +127,23 @@ export const ShowClusterUpgrade = ({ serverId }: { serverId?: string }) => {
 	const serverFollowers = servers.filter((n) => !n.isLeader);
 	const leader = servers.find((n) => n.isLeader);
 
+	// Upgradable from the panel: over SSH (server record) or, for the hub the
+	// panel runs on, through a privileged host helper container.
+	const canUpgrade = (n: VersionNode) => !!n.serverId || !!n.isControlPlane;
+
 	// The single node whose upgrade is enabled right now: the first still-outdated,
-	// panel-upgradable node in quorum order. Everything after it waits; the hub
-	// (no serverId) is skipped (manual). Enforces one-at-a-time, leader last.
+	// panel-upgradable node in quorum order. Everything after it waits. Enforces
+	// one-at-a-time, leader last.
 	const ordered = [...workers, ...serverFollowers, ...(leader ? [leader] : [])];
 	const nextTarget = ordered.find(
-		(n) => n.serverId && needsUpdate(n.nomadVersion),
+		(n) => canUpgrade(n) && needsUpdate(n.nomadVersion),
 	);
 
 	const runUpgrade = async (node: VersionNode) => {
-		if (!node.serverId) return;
 		try {
-			const res = await upgrade.mutateAsync({ serverId: node.serverId });
+			const res = node.serverId
+				? await upgrade.mutateAsync({ serverId: node.serverId })
+				: await upgradeControlPlane.mutateAsync();
 			toast.success(
 				res.changed
 					? `${node.name} upgraded — agent restarted`
@@ -232,15 +238,17 @@ export const ShowClusterUpgrade = ({ serverId }: { serverId?: string }) => {
 												<span className="text-xs text-muted-foreground">
 													up to date
 												</span>
-											) : !n.serverId ? (
+											) : !canUpgrade(n) ? (
 												<ManualUpgrade node={n} />
 											) : isNext ? (
 												<DialogAction
 													title={`Upgrade Nomad on ${n.name}?`}
 													description={
-														n.role === "server"
-															? "apt upgrades the package and restarts the Nomad agent. Running allocations keep running; raft rejoins after restart. Wait for it to rejoin before the next node."
-															: "apt upgrades the package and restarts the Nomad agent. Running allocations on this worker keep running and reconnect after restart."
+														n.isControlPlane
+															? "apt upgrades the package on the control-plane host and restarts the Nomad agent. Raft leadership hands off and running allocations, including this panel, keep running. The panel may lose its connection to Nomad for a few seconds."
+															: n.role === "server"
+																? "apt upgrades the package and restarts the Nomad agent. Running allocations keep running; raft rejoins after restart. Wait for it to rejoin before the next node."
+																: "apt upgrades the package and restarts the Nomad agent. Running allocations on this worker keep running and reconnect after restart."
 													}
 													type="default"
 													onClick={() => runUpgrade(n)}
@@ -248,9 +256,9 @@ export const ShowClusterUpgrade = ({ serverId }: { serverId?: string }) => {
 													<Button
 														size="sm"
 														variant="outline"
-														disabled={upgrade.isPending}
+														disabled={upgrading}
 													>
-														{upgrade.isPending ? (
+														{upgrading ? (
 															<Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />
 														) : (
 															<ArrowUpCircle className="mr-2 h-3.5 w-3.5" />
@@ -276,11 +284,9 @@ export const ShowClusterUpgrade = ({ serverId }: { serverId?: string }) => {
 						<AlertBlock type="info">
 							Use the Upgrade buttons one node at a time — they're enabled in
 							quorum-safe order so raft is never lost. Each upgrades the Nomad
-							package over SSH and restarts the agent only if it actually
-							changed (running allocations keep running). The control-plane hub
-							has no server record, so upgrade it manually (
-							<span className="font-mono">apt-get install nomad</span> on the
-							hub).
+							package (over SSH, or on the control-plane hub through a host
+							helper container) and restarts the agent only if it actually
+							changed. Running allocations keep running.
 						</AlertBlock>
 						<div className="text-sm">
 							<p className="font-medium mb-1">Quorum-safe order</p>
