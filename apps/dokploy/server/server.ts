@@ -153,6 +153,18 @@ void (async () => {
 					void ensureTraefikDnsEnv().catch((e) =>
 						console.error("ensureTraefikDnsEnv:", e),
 					);
+					// Post-roll image cleanup: each panel release is a ~1.5-2 GB image and
+					// old ones linger until the nightly cleanup — several releases in a
+					// day filled the hub disk and blocked the next pull. Once this panel
+					// holds leadership the previous panel container is gone, so prune
+					// images no container uses (same as "Clean Unused Images"; volumes
+					// are never touched). Delayed so the old alloc is fully removed.
+					setTimeout(() => {
+						void import("@nomploy/server/utils/docker/utils")
+							.then(({ cleanupImages }) => cleanupImages())
+							.then(() => console.log("🧹 Post-roll: pruned unused images"))
+							.catch((e) => console.error("post-roll image prune:", e));
+					}, 3 * 60_000);
 					// Evaluate user-defined metric alert rules and notify on transitions.
 					const { startAlertLoop } = await import(
 						"@nomploy/server/services/alerts"
